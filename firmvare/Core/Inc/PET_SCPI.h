@@ -1,10 +1,9 @@
 //====include Guards (or #pragma once) Prevent the header from being included multiple times.====
-#ifndef PET_4882_H_
-#define PET_4882_H_
+#ifndef PET_SCPI_H_
+#define PET_SCPI_H_
 
 //Compile options
 //#define IS_A_TEST_VERSION
-//#define ENABLE_ERROR_HANDLING
 
 //====Other Header Includes====
 #include <stdio.h>
@@ -16,10 +15,6 @@
 
 #include "stm32f1xx_hal.h"
 
-#ifdef ENABLE_ERROR_HANDLING
-  #include "PET_ERROR.h"
-  #include "PET_ERROR.c"
-#endif
 
 //====Macro Definitions (#define)====
 //#define input_buffer_size 1024
@@ -27,6 +22,8 @@
 //#define function_buffer_size 256
 #define Input_buffer_Size 1024
 #define Output_buffer_Size 1024
+#define PET_FUNCTION_BUFFER_SIZE 8   // command handlers per program message (units separated by ';')
+#define PET_MNEMONIC_LIST_SIZE 128    // entries per mnemonic list, including the terminating NULL
 
 //====Type Definitions (typedef)====
 
@@ -88,7 +85,7 @@ typedef struct Input_FIFO {   // Structure declaration
   bool Full;
   bool Empty;
   uint32_t Lenght;
-  uint8_t Data[Input_buffer_Size];
+  uint8_t Data[2 * Input_buffer_Size]; // second half mirrors the first, see Input_FIFO_Write()
 }Input_FIFO; // End the structure with a semicolon
 
 typedef struct Output_FIFO {   // Structure declaration
@@ -107,18 +104,14 @@ typedef struct PET_488_2
   struct Input_FIFO input_buffer;
   struct Output_FIFO output_buffer;
   struct program_mnemonic* last_command_root;
-  struct program_mnemonic* function_buffer[8];
+  struct program_mnemonic* function_buffer[PET_FUNCTION_BUFFER_SIZE];
   uint8_t function_buffer_index;
-  union data_union data_buffer[8][5];
+  union data_union data_buffer[PET_FUNCTION_BUFFER_SIZE][5];
   uint8_t* read_input_buffer_until;
-  struct program_mnemonic* common_command_mnemonics[10];
-  struct program_mnemonic* simple_command_mnemonics[10];
-  struct program_mnemonic* compound_command_mnemonics[10];
-  struct program_mnemonic root_mnemonic;
-  struct program_mnemonic IDN_mnemonic;
-  struct program_mnemonic RST_mnemonic;
-  struct program_mnemonic SYSTem_mnemonic;
-  struct program_mnemonic SYSTem_Ld_mnemonic;
+  struct program_mnemonic* common_command_mnemonics[PET_MNEMONIC_LIST_SIZE];
+  struct program_mnemonic* simple_command_mnemonics[PET_MNEMONIC_LIST_SIZE];
+  struct program_mnemonic* compound_command_mnemonics[PET_MNEMONIC_LIST_SIZE];
+  struct program_mnemonic* root_mnemonic; // Root of the command tree, set by PET_4882_function_init() (PET_SCPI_Commands.c)
 } PET_488_2;
 
 
@@ -170,6 +163,8 @@ void Input_FIFO_Init( struct Input_FIFO *FIFO);
 uint8_t Input_FIFO_Write( struct Input_FIFO *FIFO, uint8_t *Data );
 uint8_t Input_FIFO_Read( struct Input_FIFO *FIFO, uint8_t *Data );
 uint8_t Input_FIFO_Move_pointer( PET_488_2* pet_488_2_instance, struct Input_FIFO *FIFO, uint8_t **ptr );
+uint8_t* Input_FIFO_Normalize_pointer( struct Input_FIFO *FIFO, uint8_t *ptr );
+void Input_FIFO_Set_read_pointer( struct Input_FIFO *FIFO, uint8_t *ptr );
 void Output_FIFO_Init( struct Output_FIFO *FIFO);
 uint8_t Output_FIFO_Write( struct Output_FIFO *FIFO, uint8_t *Data );
 uint8_t Output_FIFO_Read( struct Output_FIFO *FIFO, uint8_t *Data );
@@ -179,44 +174,6 @@ uint8_t Output_FIFO_Read( struct Output_FIFO *FIFO, uint8_t *Data );
 
 
 
-
-
-
-//====Function Declarations (Prototypes)====
-// Common Commands
-uint8_t PET_4882_IDN_query(union data_union *var_1, union data_union *var_2, union data_union *var_3, union data_union *var_4, union data_union *var_5);
-uint8_t PET_4882_RST_command(union data_union *var_1, union data_union *var_2, union data_union *var_3, union data_union *var_4, union data_union *var_5);
-
-//Simple Commands
-
-//Compound Commands
-uint8_t PET_4882_SYSTem_Ld(union data_union *var_1, union data_union *var_2, union data_union *var_3, union data_union *var_4, union data_union *var_5);
-
-void PET_4882_function_init(PET_488_2* pet_488_2_instance);
-//====Global Variable Declarations (with extern)====
-
-
-
-//struct program_mnemonic root_mnemonic;
-
-// Common Commands
-
-//struct program_mnemonic IDN_mnemonic;
-//struct program_mnemonic RST_mnemonic;
-
-
-
-
-//Simple Commands
-
-
-
-
-//Compound Commands
-
-//struct program_mnemonic SYSTem_mnemonic;
-
-//struct program_mnemonic SYSTem_Ld_mnemonic;
 
 
 

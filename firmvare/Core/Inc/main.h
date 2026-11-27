@@ -57,6 +57,14 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define IO_1_Pin GPIO_PIN_0
+#define IO_1_GPIO_Port GPIOC
+#define IO_2_Pin GPIO_PIN_1
+#define IO_2_GPIO_Port GPIOC
+#define IO_3_Pin GPIO_PIN_2
+#define IO_3_GPIO_Port GPIOC
+#define IO_4_Pin GPIO_PIN_3
+#define IO_4_GPIO_Port GPIOC
 #define RS485_DE_Pin GPIO_PIN_0
 #define RS485_DE_GPIO_Port GPIOA
 #define RS485_RE_Pin GPIO_PIN_1
@@ -69,6 +77,16 @@ void Error_Handler(void);
 #define LED3_GPIO_Port GPIOB
 #define BUTTON5_Pin GPIO_PIN_8
 #define BUTTON5_GPIO_Port GPIOE
+#define IO_5_Pin GPIO_PIN_12
+#define IO_5_GPIO_Port GPIOE
+#define IO_6_Pin GPIO_PIN_13
+#define IO_6_GPIO_Port GPIOE
+#define IO_7_Pin GPIO_PIN_14
+#define IO_7_GPIO_Port GPIOE
+#define IO_8_Pin GPIO_PIN_15
+#define IO_8_GPIO_Port GPIOE
+#define SPI1_CS6_Pin GPIO_PIN_8
+#define SPI1_CS6_GPIO_Port GPIOD
 #define BUTTON1_Pin GPIO_PIN_9
 #define BUTTON1_GPIO_Port GPIOD
 #define BUTTON2_Pin GPIO_PIN_10
@@ -77,8 +95,16 @@ void Error_Handler(void);
 #define BUTTON3_GPIO_Port GPIOD
 #define BUTTON4_Pin GPIO_PIN_15
 #define BUTTON4_GPIO_Port GPIOD
-#define CS5_Pin GPIO_PIN_7
-#define CS5_GPIO_Port GPIOD
+#define SPI1_CS1_Pin GPIO_PIN_3
+#define SPI1_CS1_GPIO_Port GPIOD
+#define SPI1_CS2_Pin GPIO_PIN_4
+#define SPI1_CS2_GPIO_Port GPIOD
+#define SPI1_CS3_Pin GPIO_PIN_5
+#define SPI1_CS3_GPIO_Port GPIOD
+#define SPI1_CS4_Pin GPIO_PIN_6
+#define SPI1_CS4_GPIO_Port GPIOD
+#define SPI1_CS5_Pin GPIO_PIN_7
+#define SPI1_CS5_GPIO_Port GPIOD
 
 /* USER CODE BEGIN Private defines */
 

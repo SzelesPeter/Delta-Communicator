@@ -44,7 +44,9 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    Core/Src/PET.c
+    Core/Src/PET_SCPI.c
+    Core/Src/PET_SCPI_Commands.c
+    Core/Src/PET_Error.c
 )
 
 # Add include paths

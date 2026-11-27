@@ -1,9 +1,9 @@
-#include "PET.h"
+#include "PET_SCPI.h"
+#include "PET_SCPI_Commands.h"
+#include "PET_Error.h"
 #include "main.h"
 #include <stdint.h>
 
-
-extern UART_HandleTypeDef huart3;
 //TODO:
 //  \r not handled correctly as message terminator
 //when incrementing (*ptr)++ check for buffer overflow
@@ -19,9 +19,7 @@ extern UART_HandleTypeDef huart3;
         uint8_t test_sting[] = "*IDN?\n";
         printf("START\n");
         PET_4882_Init(&PET_488_2_1);
-        #ifdef ENABLE_ERROR_HANDLING
-        PET_ERROR_init();
-        #endif
+        PET_Error_Init();
 
         for(int i = 0; test_sting[i] != '\0'; i++)
             {
@@ -40,34 +38,35 @@ void PET_4882_Init(PET_488_2* pet_488_2_instance)
     Input_FIFO_Init(&pet_488_2_instance->input_buffer);
     Output_FIFO_Init(&pet_488_2_instance->output_buffer);
     PET_4882_function_init(pet_488_2_instance);
-    pet_488_2_instance->last_command_root = &pet_488_2_instance->root_mnemonic;
+    pet_488_2_instance->last_command_root = pet_488_2_instance->root_mnemonic;
 }
 
 void PET_4882_Recive_character(PET_488_2* pet_488_2_instance, uint8_t character)
 {
     if (Input_FIFO_Write(&pet_488_2_instance->input_buffer, &character) != 0)
     {
-        #ifdef ENABLE_ERROR_HANDLING
-        Error_Event(&Error_FIFO_1, (uint8_t *)"Input buffer overflow");
-        #endif
-        
+        PET_Error_Push(PET_ERR_INPUT_BUFFER_OVERRUN, "Input buffer overrun");
+        PET_4882_Init(pet_488_2_instance);
+        return;
     }
-    if((character == '\n') || (character == '\r'))
+    // Only NL terminates a program message (IEEE 488.2). CR is white space, so "\r\n" works too.
+    if(character == '\n')
     {
-        Program_Message_Terminator_FIFO_Write(&pet_488_2_instance->program_message_terminator_buffer, &pet_488_2_instance->input_buffer.Write_P);
-    } 
+        if (Program_Message_Terminator_FIFO_Write(&pet_488_2_instance->program_message_terminator_buffer, &pet_488_2_instance->input_buffer.Write_P) != 0)
+        {
+            PET_Error_Push(PET_ERR_INPUT_BUFFER_OVERRUN, "Too many messages queued");
+            PET_4882_Init(pet_488_2_instance);
+        }
+    }
 }
 
 void PET_4882_Send_response(PET_488_2* pet_488_2_instance, uint8_t* string)
 {
-    printf("%s", string);
     while(*string)
     {
         if (Output_FIFO_Write(&pet_488_2_instance->output_buffer, string) != 0)
         {
-            #ifdef ENABLE_ERROR_HANDLING
-            Error_Event(&Error_FIFO_1, (uint8_t *)"Output buffer overflow");
-            #endif
+            PET_Error_Push(PET_ERR_DEVICE_SPECIFIC, "Output buffer overflow");
             return;
         }
         string++;
@@ -84,31 +83,47 @@ void PET_4882_Process(PET_488_2* pet_488_2_instance)
         pet_488_2_instance->function_buffer_index = 0;
         if (Program_Message_Terminator_FIFO_Read(&pet_488_2_instance->program_message_terminator_buffer, &pet_488_2_instance->read_input_buffer_until) != 0)
         {
-            #ifdef ENABLE_ERROR_HANDLING
-            Error_Event(&Error_FIFO_1, (uint8_t *)"Program message terminator buffer underflow");
-            #endif
+            PET_Error_Push(PET_ERR_DEVICE_SPECIFIC, "Terminator buffer underflow");
             return;
         }
 
         do // Process all received message units
         {
             Step_thru_white_space(&FIFO_ptr);
-            
-            if((*FIFO_ptr == '\n') || (*FIFO_ptr == '\r'))
+
+            if(Is_program_message_terminator(&FIFO_ptr))
             {
-                #ifdef ENABLE_ERROR_HANDLING
-                Error_Event(&Error_FIFO_1, (uint8_t *)"Empty command received");
-                #endif
-                pet_488_2_instance->input_buffer.Read_P = FIFO_ptr + 1;   // Move read pointer past the termination character(s)
+                // Empty message, or nothing after the last ';'. Not an error.
+                Step_thru_program_message_terminator(&FIFO_ptr);
+                exacute_command_function(pet_488_2_instance);
+                Input_FIFO_Set_read_pointer(&pet_488_2_instance->input_buffer, FIFO_ptr);
                 return;
             }
-            else if ((*FIFO_ptr >= 'A' && *FIFO_ptr <= 'Z') || (*FIFO_ptr >= 'a' && *FIFO_ptr <= 'z'))
+
+            if(pet_488_2_instance->function_buffer_index >= PET_FUNCTION_BUFFER_SIZE)
             {
+                PET_Error_Push(PET_ERR_COMMAND, "Too many commands in one message");
+                PET_4882_Init(pet_488_2_instance);
+                return;
+            }
+
+            if ((*FIFO_ptr >= 'A' && *FIFO_ptr <= 'Z') || (*FIFO_ptr >= 'a' && *FIFO_ptr <= 'z'))
+            {
+                uint8_t* header_start = FIFO_ptr;
+                struct program_mnemonic* header_root = current_command_root;
                 if(Decode_simple_command_program_header(pet_488_2_instance, &current_command_root, &FIFO_ptr) != 0)
                 {
-                    #ifdef ENABLE_ERROR_HANDLING
-                    Error_Event(&Error_FIFO_1, (uint8_t *)"Invalid simple command received");
-                    #endif
+                    // Not a simple command: try it as a compound command without the leading ':'
+                    FIFO_ptr = header_start;
+                    current_command_root = header_root;
+                }
+                else
+                {
+                    header_start = 0;
+                }
+                if((header_start != 0) && (Decode_compound_command_program_header(pet_488_2_instance, &current_command_root, &FIFO_ptr) != 0))
+                {
+                    PET_Error_Push(PET_ERR_UNDEFINED_HEADER, "Undefined header");
                     PET_4882_Init(pet_488_2_instance);
                     return;
                 }
@@ -117,9 +132,7 @@ void PET_4882_Process(PET_488_2* pet_488_2_instance)
             {
                 if(Decode_common_command_program_header(pet_488_2_instance, &current_command_root, &FIFO_ptr) != 0)
                 {
-                    #ifdef ENABLE_ERROR_HANDLING
-                    Error_Event(&Error_FIFO_1, (uint8_t *)"Invalid common command received");
-                    #endif
+                    PET_Error_Push(PET_ERR_UNDEFINED_HEADER, "Undefined header");
                     PET_4882_Init(pet_488_2_instance);
                     return;
                 }
@@ -128,18 +141,14 @@ void PET_4882_Process(PET_488_2* pet_488_2_instance)
             {
                 if(Decode_compound_command_program_header(pet_488_2_instance, &current_command_root, &FIFO_ptr) != 0)
                 {
-                    #ifdef ENABLE_ERROR_HANDLING
-                    Error_Event(&Error_FIFO_1, (uint8_t *)"Invalid compound command received");
-                    #endif
+                    PET_Error_Push(PET_ERR_UNDEFINED_HEADER, "Undefined header");
                     PET_4882_Init(pet_488_2_instance);
                     return;
                 }
             }
             else
             {
-                #ifdef ENABLE_ERROR_HANDLING
-                Error_Event(&Error_FIFO_1, (uint8_t *)"Invalid command received");
-                #endif
+                PET_Error_Push(PET_ERR_SYNTAX, "Syntax error");
                 PET_4882_Init(pet_488_2_instance);
                 return;
             }
@@ -150,9 +159,7 @@ void PET_4882_Process(PET_488_2* pet_488_2_instance)
                 {
                     return; // Wait for more data
                 }
-                #ifdef ENABLE_ERROR_HANDLING
-                Error_Event(&Error_FIFO_1, (uint8_t *)"Invalid or insufficient data provided");
-                #endif
+                // Decode_program_data() has already queued the error
                 PET_4882_Init(pet_488_2_instance);
                 return;
             }
@@ -165,24 +172,18 @@ void PET_4882_Process(PET_488_2* pet_488_2_instance)
                 Step_thru_program_message_terminator(&FIFO_ptr);
                 if(add_command_function_to_buffer(pet_488_2_instance, &current_command_root))
                 {
-                    #ifdef ENABLE_ERROR_HANDLING
-                    Error_Event(&Error_FIFO_1, (uint8_t *)"Function buffer overflow");
-                    #endif
                     PET_4882_Init(pet_488_2_instance);
                     return;
                 }
                 exacute_command_function(pet_488_2_instance);
                 more_message_units = false;
-                pet_488_2_instance->input_buffer.Read_P = FIFO_ptr;   // Move read pointer past the termination character(s)
+                Input_FIFO_Set_read_pointer(&pet_488_2_instance->input_buffer, FIFO_ptr);   // Move read pointer past the termination character
             }
             else if(Is_program_message_unit_separator(&FIFO_ptr))
             {
                 Step_thru_program_message_unit_separator(&FIFO_ptr);
                 if(add_command_function_to_buffer(pet_488_2_instance, &current_command_root))
                 {
-                    #ifdef ENABLE_ERROR_HANDLING
-                    Error_Event(&Error_FIFO_1, (uint8_t *)"Function buffer overflow");
-                    #endif
                     PET_4882_Init(pet_488_2_instance);
                     return;
                 }
@@ -190,12 +191,18 @@ void PET_4882_Process(PET_488_2* pet_488_2_instance)
             }
             else
             {
-                #ifdef ENABLE_ERROR_HANDLING
-                Error_Event(&Error_FIFO_1, (uint8_t *)"Invalid termination of command");
-                #endif
+                if(Is_program_data_separator(&FIFO_ptr) || Is_mnemonic_character(*FIFO_ptr) || (*FIFO_ptr == '\"') || (*FIFO_ptr == '\''))
+                {
+                    PET_Error_Push(PET_ERR_PARAMETER_NOT_ALLOWED, "Parameter not allowed");
+                }
+                else
+                {
+                    PET_Error_Push(PET_ERR_INVALID_SEPARATOR, "Invalid separator");
+                }
                 PET_4882_Init(pet_488_2_instance);
+                return;
             }
-            
+
         }
         while(more_message_units); // Is there a PROGRAM MESSAGE UNIT SEPARATOR (';') present?
     }
@@ -203,7 +210,12 @@ void PET_4882_Process(PET_488_2* pet_488_2_instance)
 
 uint8_t add_command_function_to_buffer(PET_488_2* pet_488_2_instance, struct program_mnemonic** found_command)
 {
-    if(pet_488_2_instance->function_buffer_index < 8)
+    if(((*found_command)->is_end_mnemonic == false) || ((*found_command)->function == 0))
+    {
+        PET_Error_Push(PET_ERR_UNDEFINED_HEADER, "Incomplete command header");
+        return 1;
+    }
+    if(pet_488_2_instance->function_buffer_index < PET_FUNCTION_BUFFER_SIZE)
     {
         pet_488_2_instance->last_command_root = *found_command;
         pet_488_2_instance->function_buffer[pet_488_2_instance->function_buffer_index] = *found_command;
@@ -212,20 +224,17 @@ uint8_t add_command_function_to_buffer(PET_488_2* pet_488_2_instance, struct pro
     }
     else
     {
+        PET_Error_Push(PET_ERR_COMMAND, "Too many commands in one message");
         return 1; // Function buffer full
     }
 }
 
 uint8_t exacute_command_function(PET_488_2* pet_488_2_instance)
 {
+    // A handler that fails queues its own error, so the return value needs no handling here.
     for(uint8_t i = 0; i < pet_488_2_instance->function_buffer_index; i++)
     {
-        if(pet_488_2_instance->function_buffer[i]->function(&pet_488_2_instance->data_buffer[i][0],&pet_488_2_instance->data_buffer[i][1],&pet_488_2_instance->data_buffer[i][2],&pet_488_2_instance->data_buffer[i][3],&pet_488_2_instance->data_buffer[i][4]))
-        {
-            #ifdef ENABLE_ERROR_HANDLING
-            Error_Event(&Error_FIFO_1, (uint8_t *)"Cant process command");
-            #endif
-        }
+        pet_488_2_instance->function_buffer[i]->function(&pet_488_2_instance->data_buffer[i][0],&pet_488_2_instance->data_buffer[i][1],&pet_488_2_instance->data_buffer[i][2],&pet_488_2_instance->data_buffer[i][3],&pet_488_2_instance->data_buffer[i][4]);
     }
     pet_488_2_instance->function_buffer_index = 0; // Reset function buffer index after command execution
     return 0;
@@ -235,7 +244,7 @@ uint8_t Decode_simple_command_program_header(PET_488_2* pet_488_2_instance, stru
 {
     uint8_t tmp_mnemonic[13] = {0};
     uint8_t index = 0;
-    *current_command_root = &pet_488_2_instance->root_mnemonic; //reset current cooand pointer to root mnemonic
+    *current_command_root = pet_488_2_instance->root_mnemonic; //reset current cooand pointer to root mnemonic
 
     while(Is_mnemonic_character(**ptr))
     {
@@ -262,7 +271,7 @@ uint8_t Decode_common_command_program_header(PET_488_2* pet_488_2_instance, stru
 {
     uint8_t tmp_mnemonic[13] = {0};
     uint8_t index = 0;
-    *current_command_root = &pet_488_2_instance->root_mnemonic; //reset current cooand pointer to root mnemonic
+    *current_command_root = pet_488_2_instance->root_mnemonic; //reset current cooand pointer to root mnemonic
     
     *ptr = *ptr +1; // Skip the '*'
 
@@ -294,10 +303,15 @@ uint8_t Decode_compound_command_program_header(PET_488_2* pet_488_2_instance, st
     *current_command_root = (*current_command_root)->parent; // Move up one level in the command hierarchy
 
 
-    while(Is_program_mnemonic_separator(ptr)) 
+    bool first_mnemonic = true; // the leading ':' is optional
+    while(first_mnemonic || Is_program_mnemonic_separator(ptr))
     {
-        Step_thru_program_mnemonic_separator(ptr); // Skip the ':'
-        
+        first_mnemonic = false;
+        if(Is_program_mnemonic_separator(ptr))
+        {
+            Step_thru_program_mnemonic_separator(ptr); // Skip the ':'
+        }
+
         while(Is_mnemonic_character(**ptr))
         {
             if(index < 12) // Prevent buffer overflow
@@ -314,12 +328,17 @@ uint8_t Decode_compound_command_program_header(PET_488_2* pet_488_2_instance, st
             // No match found, reset pointer and try again
             *ptr = saved_ptr;
             index = 0;
-            *current_command_root = &pet_488_2_instance->root_mnemonic; //reset current cooand pointer to root mnemonic
+            *current_command_root = pet_488_2_instance->root_mnemonic; //reset current cooand pointer to root mnemonic
 
-            while(Is_program_mnemonic_separator(ptr)) 
+            first_mnemonic = true;
+            while(first_mnemonic || Is_program_mnemonic_separator(ptr))
             {
-                Step_thru_program_mnemonic_separator(ptr); // Skip the ':'
-                
+                first_mnemonic = false;
+                if(Is_program_mnemonic_separator(ptr))
+                {
+                    Step_thru_program_mnemonic_separator(ptr); // Skip the ':'
+                }
+
                 while(Is_mnemonic_character(**ptr))
                 {
                     if(index < 12) // Prevent buffer overflow
@@ -394,100 +413,95 @@ uint8_t Find_maching_mnemonic(struct program_mnemonic** mnemonics_list_ptr, stru
 
 uint8_t Decode_program_data(PET_488_2* pet_488_2_instance, struct program_mnemonic** current_command_root, uint8_t** ptr)
 {
+    union data_union* data = pet_488_2_instance->data_buffer[pet_488_2_instance->function_buffer_index];
     Step_thru_program_header_separator(ptr);
 
     for(uint8_t i = 0; i < 5; i++)
     {
-        if (0 ==i)
+        PROGRAM_DATA data_type = (*current_command_root)->data_types[i];
+        if(data_type == NON)
         {
-            if (Is_program_header_separator(ptr))
-            {
-                Step_thru_program_header_separator(ptr);
-            }
+            break; // No more parameters expected
         }
-        else
+        if (i > 0)
         {
-            if((*current_command_root)->data_types[i] != NON)
+            Step_thru_white_space(ptr);
+            if (!Is_program_data_separator(ptr))
             {
-                Step_thru_white_space(ptr);
-                if (Is_program_data_separator(ptr))
-                {
-                    Step_thru_program_data_separator(ptr);
-                }
-                else
-                {
-                    return 1; // Not enough data provided
-                }
-                Step_thru_white_space(ptr);
+                PET_Error_Push(PET_ERR_MISSING_PARAMETER, "Missing parameter");
+                return 1;
             }
+            Step_thru_program_data_separator(ptr);
         }
-        uint8_t tmp_character_program_data[13] = {0};
-            float tmp_decimal_numeric_program_data = 0;
-        switch ((*current_command_root)->data_types[i])
+        Step_thru_white_space(ptr);
+        if(Is_program_message_terminator(ptr) || Is_program_message_unit_separator(ptr) || Is_program_data_separator(ptr))
         {
-        case NON:
-            break;
+            PET_Error_Push(PET_ERR_MISSING_PARAMETER, "Missing parameter");
+            return 1;
+        }
+
+        switch (data_type)
+        {
         case CHARACTER_PROGRAM_DATA:
-            
-            if (Decode_character_program_data(ptr, tmp_character_program_data) != 0)
             {
-                return 1; // Error decoding character data
+                uint8_t tmp_character_program_data[13] = {0};
+                if (Decode_character_program_data(ptr, tmp_character_program_data) != 0)
+                {
+                    PET_Error_Push(PET_ERR_DATA_TYPE, "Data type error");
+                    return 1;
+                }
+                strcpy(data[i].string, (char*)tmp_character_program_data);
             }
-            strcpy(pet_488_2_instance->data_buffer[pet_488_2_instance->function_buffer_index][i].string, (char*)tmp_character_program_data);
             break;
         case DECIMAL_NUMERIC_PROGRAM_DATA:
-            
-            if (Decode_decimal_numeric_program_data(ptr, (float*)&tmp_decimal_numeric_program_data) != 0)
             {
-                return 1; // Error decoding decimal numeric data
+                float tmp_decimal_numeric_program_data = 0;
+                if (Decode_decimal_numeric_program_data(ptr, &tmp_decimal_numeric_program_data) != 0)
+                {
+                    PET_Error_Push(PET_ERR_DATA_TYPE, "Numeric data error");
+                    return 1;
+                }
+                data[i].f = tmp_decimal_numeric_program_data;
             }
-            pet_488_2_instance->data_buffer[pet_488_2_instance->function_buffer_index][i].f = tmp_decimal_numeric_program_data;
-            break;
-        case SUFFIX_PROGRAM_DATA:
-            return 1; // Unsupported data type
-            break;
-        case NONDECIMAL_NUMERIC_PROGRAM_DATA:
-            return 1; // Unsupported data type
             break;
         case STRING_PROGRAM_DATA:
             {
                 uint8_t tmp_string_program_data[256] = {0};
-                uint8_t tmp_error = 1;
-                tmp_error = Decode_string_program_data(pet_488_2_instance, ptr, tmp_string_program_data);
+                uint8_t tmp_error = Decode_string_program_data(pet_488_2_instance, ptr, tmp_string_program_data);
                 if (tmp_error == 2)
                 {
                     return 2; // String not completed before buffer end
                 }
                 else if (tmp_error != 0)
                 {
-                    return 1; // Error decoding string data
+                    PET_Error_Push(PET_ERR_STRING_DATA, "String data error");
+                    return 1;
                 }
-                strcpy(pet_488_2_instance->data_buffer[pet_488_2_instance->function_buffer_index][i].string, (char*)tmp_string_program_data);  
+                strcpy(data[i].string, (char*)tmp_string_program_data);
             }
             break;
         case ARBITRARY_BLOCK_PROGRAM_DATA:
             {
                 uint8_t tmp_string_program_data[256] = {0};
-                uint8_t tmp_error = 1;
-                tmp_error = Decode_arbitrary_block_program_data(pet_488_2_instance, ptr, tmp_string_program_data);
+                uint8_t tmp_error = Decode_arbitrary_block_program_data(pet_488_2_instance, ptr, tmp_string_program_data);
                 if (tmp_error == 2)
                 {
-                    return 2; // String not completed before buffer end
+                    return 2; // Block not completed before buffer end
                 }
                 else if (tmp_error != 0)
                 {
-                    return 1; // Error decoding string data
+                    PET_Error_Push(PET_ERR_DATA_TYPE, "Block data error");
+                    return 1;
                 }
-                strcpy(pet_488_2_instance->data_buffer[pet_488_2_instance->function_buffer_index][i].string, (char*)tmp_string_program_data);
+                strcpy(data[i].string, (char*)tmp_string_program_data);
             }
             break;
+        case SUFFIX_PROGRAM_DATA:
+        case NONDECIMAL_NUMERIC_PROGRAM_DATA:
         case EXPRESSION_PROGRAM_DATA:
-            return 1; // Unsupported data type
-            break;
-
         default:
-            return 1; // Unsupported data type
-            break;
+            PET_Error_Push(PET_ERR_DATA_TYPE, "Unsupported data type");
+            return 1;
         }
     }
     return 0;
@@ -885,7 +899,7 @@ void Step_thru_program_mnemonic_separator(uint8_t** ptr)
 
 void Step_thru_program_message_terminator(uint8_t** ptr)
 {
-    while((**ptr == '\n') || (**ptr == '\r'))
+    if(**ptr == '\n')
     {
         (*ptr)++;
     }
@@ -894,7 +908,7 @@ void Step_thru_program_message_terminator(uint8_t** ptr)
 
 bool Is_program_message_terminator(uint8_t** ptr)
 {
-    if((**ptr == '\n') || (**ptr == '\r'))
+    if(**ptr == '\n')
     {
         return true;
     }
@@ -954,7 +968,10 @@ uint8_t Input_FIFO_Write( struct Input_FIFO *FIFO, uint8_t *Data )
 {
 	if(!FIFO->Full)
 	{
+		// Every byte is stored twice, Lenght bytes apart, so the parser can read
+		// a message that wraps around the end of the ring with plain pointer increments.
 		*FIFO->Write_P = *Data;
+		*(FIFO->Write_P + FIFO->Lenght) = *Data;
 		if(FIFO->Write_P<( FIFO->Data+FIFO->Lenght-1))
 		{
 			FIFO->Write_P++;
@@ -971,6 +988,26 @@ uint8_t Input_FIFO_Write( struct Input_FIFO *FIFO, uint8_t *Data )
 		return 0;
 	}
 	return 1;
+}
+
+uint8_t* Input_FIFO_Normalize_pointer( struct Input_FIFO *FIFO, uint8_t *ptr )
+{
+	while(ptr >= (FIFO->Data + FIFO->Lenght))
+	{
+		ptr -= FIFO->Lenght;
+	}
+	while(ptr < FIFO->Data)
+	{
+		ptr += FIFO->Lenght;
+	}
+	return ptr;
+}
+
+void Input_FIFO_Set_read_pointer( struct Input_FIFO *FIFO, uint8_t *ptr )
+{
+	FIFO->Read_P = Input_FIFO_Normalize_pointer(FIFO, ptr);
+	FIFO->Full = false;
+	FIFO->Empty = (FIFO->Read_P == FIFO->Write_P);
 }
 
 uint8_t Input_FIFO_Read( struct Input_FIFO *FIFO, uint8_t *Data )
@@ -998,16 +1035,11 @@ uint8_t Input_FIFO_Read( struct Input_FIFO *FIFO, uint8_t *Data )
 
 uint8_t Input_FIFO_Move_pointer(PET_488_2* pet_488_2_instance, struct Input_FIFO *FIFO, uint8_t **ptr )
 {
-	if((*ptr != FIFO->Write_P) && (*ptr != pet_488_2_instance->read_input_buffer_until-1))
+	uint8_t* position = Input_FIFO_Normalize_pointer(FIFO, *ptr);
+	uint8_t* last_character = Input_FIFO_Normalize_pointer(FIFO, pet_488_2_instance->read_input_buffer_until - 1);
+	if((position != FIFO->Write_P) && (position != last_character))
 	{
-		if(*ptr<(FIFO->Data+FIFO->Lenght-1))
-		{
-			(*ptr)++;
-		}
-		else
-		{
-			*ptr = FIFO->Data;
-		}
+		*ptr = *ptr + 1; // the mirrored second half keeps this valid across the wrap
 		return 0;
 	}
 	return 1;
@@ -1124,129 +1156,6 @@ uint8_t Program_Message_Terminator_FIFO_Read( struct program_message_terminator_
 }
 
 
-
-//===========================================================================================================
-
-void PET_4882_function_init(PET_488_2* pet_488_2_instance)
-{
-	strcpy((char*)&pet_488_2_instance->root_mnemonic.mnemonic_name, ("ROOT"));
-	pet_488_2_instance->root_mnemonic.parent = 0;
-	memset(pet_488_2_instance->root_mnemonic.data_types, NON, 10);
-	pet_488_2_instance->root_mnemonic.function = 0;
-	pet_488_2_instance->root_mnemonic.is_end_mnemonic = false;
-
-	strcpy((char*)&pet_488_2_instance->IDN_mnemonic.mnemonic_name, "IDN?");
-	pet_488_2_instance->IDN_mnemonic.parent = &pet_488_2_instance->root_mnemonic;
-	memset(pet_488_2_instance->IDN_mnemonic.data_types, NON, 10);
-	pet_488_2_instance->IDN_mnemonic.function = &PET_4882_IDN_query;
-	pet_488_2_instance->IDN_mnemonic.is_end_mnemonic = true;
-
-	strcpy((char*)&pet_488_2_instance->RST_mnemonic.mnemonic_name, "RST");
-	pet_488_2_instance->RST_mnemonic.parent = &pet_488_2_instance->root_mnemonic;
-	memset(pet_488_2_instance->IDN_mnemonic.data_types, NON, 10);
-	pet_488_2_instance->RST_mnemonic.function = &PET_4882_RST_command;
-	pet_488_2_instance->RST_mnemonic.is_end_mnemonic = true;
-
-	strcpy((char*)&pet_488_2_instance->SYSTem_mnemonic.mnemonic_name, "SYSTem");
-	pet_488_2_instance->SYSTem_mnemonic.parent = &pet_488_2_instance->root_mnemonic;
-	memset(pet_488_2_instance->SYSTem_mnemonic.data_types, NON, 10);
-	pet_488_2_instance->SYSTem_mnemonic.function = 0;
-	pet_488_2_instance->SYSTem_mnemonic.is_end_mnemonic = false;
-
-	strcpy((char*)&pet_488_2_instance->SYSTem_Ld_mnemonic.mnemonic_name, "Ld");
-	pet_488_2_instance->SYSTem_Ld_mnemonic.parent = &pet_488_2_instance->SYSTem_mnemonic;
-	memset(pet_488_2_instance->SYSTem_Ld_mnemonic.data_types, NON, 10);
-	pet_488_2_instance->SYSTem_Ld_mnemonic.data_types[0] = CHARACTER_PROGRAM_DATA;
-	pet_488_2_instance->SYSTem_Ld_mnemonic.data_types[1] = CHARACTER_PROGRAM_DATA;
-	pet_488_2_instance->SYSTem_Ld_mnemonic.function = &PET_4882_SYSTem_Ld;
-	pet_488_2_instance->SYSTem_Ld_mnemonic.is_end_mnemonic = true;
-
-	pet_488_2_instance->common_command_mnemonics[0] = &pet_488_2_instance->IDN_mnemonic;
-	pet_488_2_instance->common_command_mnemonics[1] = &pet_488_2_instance->RST_mnemonic;
-	pet_488_2_instance->common_command_mnemonics[2] = 0;
-
-	pet_488_2_instance->simple_command_mnemonics[0] = 0;
-
-	pet_488_2_instance->compound_command_mnemonics[0] = &pet_488_2_instance->SYSTem_mnemonic;
-	pet_488_2_instance->compound_command_mnemonics[1] = &pet_488_2_instance->SYSTem_Ld_mnemonic;
-	pet_488_2_instance->compound_command_mnemonics[2] = 0;
-}
-
-
-// Common Commands
-uint8_t PET_4882_IDN_query(union data_union *var_1, union data_union *var_2, union data_union *var_3, union data_union *var_4, union data_union *var_5)
-{
-    uint8_t response[] = "MyInstrument,Model1234,Serial0001,1.0\n";
-    //PET_4882_Send_response(response);
-    HAL_UART_Transmit(&huart3, response, 40, 1000);
-    
-    printf("%s", response);
-    return 0;
-}
-
-uint8_t PET_4882_RST_command(union data_union *var_1, union data_union *var_2, union data_union *var_3, union data_union *var_4, union data_union *var_5)
-{
-    //PET_4882_Init();
-    //printf("PET_4882_RST_command\n");
-    return 0;
-}
-
-
-
-//Simple Commands
-
-
-//Compound Commands
-
-uint8_t PET_4882_SYSTem_Ld(union data_union *var_1, union data_union *var_2, union data_union *var_3, union data_union *var_4, union data_union *var_5)
-{
-    //uint8_t response[] = "Firmware Version 1.0\n";
-    //PET_4882_Send_response(response);
-    //uint8_t message[256];
-    //sprintf((char*)message, "ET_4882_SYSTem_NUMber_query %f\n", var_1->f);
-    //printf("%s", message);
-	if(var_1->string[0] == '1')
-	{
-        
-		if(var_2->string[0] == '0')
-		{
-            uint8_t response[] = "GPIO_reset\n";
-            printf("%s", response);
-			//HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, 0);
-            HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-		}
-		if(var_2->string[0] == '1')
-		{
-			//HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, 1);
-            HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_RESET);
-		}
-	}
-	if(var_1->string[0] == '2')
-	{
-		if(var_2->string[0] == '0')
-		{
-			//HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, 0);
-            HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);
-		}
-		if(var_2->string[0] == '1')
-		{
-			//HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, 1);
-            HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
-		}
-	}
-	if(var_1->string[0] == '3')
-	{
-		if(var_2->string[0] == '0')
-		{
-			HAL_GPIO_WritePin(LED3_GPIO_Port, LED3_Pin, GPIO_PIN_SET);
-		}
-		if(var_2->string[0] == '1')
-		{
-			HAL_GPIO_WritePin(LED3_GPIO_Port, LED3_Pin, GPIO_PIN_RESET);
-		}
-	}
-    return 0;
-}
 
 double power(double base, int exp)
 {
